@@ -30,6 +30,7 @@ local S = {
     lastDroppedSlot = 1,
     lastDroppedAt = -10.0,
     remoteHidden = {},       -- [addr] = actor
+    remoteNoCol = {},        -- [addr] = actor whose collision was disabled while stashed on a remote player
     hooksInstalled = false,
     driverSeatHookInstalled = false,
     vehHookInstalled = false,
@@ -148,7 +149,9 @@ end
 local function make_restore_transform(scale)
     return {
         Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
-        Translation = { X = 0.0, Y = 0.0, Z = 50.0 },
+        -- Keep overhead while restoring scale so SetAttachedPhysicsState never
+        -- places a full-scale collider inside the player capsule before PickUpActor.
+        Translation = { X = 0.0, Y = 0.0, Z = cfg.stash_z or 3000.0 },
         Scale3D = { X = scale.X or 1.0, Y = scale.Y or 1.0, Z = scale.Z or 1.0 },
     }
 end
@@ -304,10 +307,9 @@ local function unstash_actor(pawn, actor)
     local origScale = get_orig_scale(actor)
 
     pcall(function() actor:SetActorHiddenInGame(false) end)
-    pcall(function() actor:SetActorEnableCollision(true) end)
     pcall(function() actor:SetActorRelativeScale3D(origScale) end)
 
-    -- Restore original scale via server attachment first so all clients receive it before equip.
+    -- Restore original scale overhead via server attachment first so all clients receive it before equip.
     pcall(function()
         pawn:Server_AttachActor(actor, pawn, make_restore_transform(origScale), FName("None"), 0)
     end)
@@ -328,6 +330,9 @@ local function unstash_actor(pawn, actor)
         end
     end
 
+    -- Re-enable actor collision only after PickUpActor -> SetPickedUpPhysicsState has
+    -- disabled mesh collision, so multi-collider items don't push the player capsule.
+    pcall(function() actor:SetActorEnableCollision(true) end)
     S.inputSyncedAddr = nil
     enable_item_input_and_interactions(pawn, actor)
     Core.vlog("Equipped %s from slot %d", Core.item_name(actor), S.activeSlot)
@@ -550,7 +555,6 @@ local function on_rep_pickup_post(selfParam)
     local held = get_held(pawn)
     if Core.valid(held) then
         pcall(function() held:SetActorHiddenInGame(false) end)
-        pcall(function() held:SetActorEnableCollision(true) end)
         enable_item_input_and_interactions(pawn, held)
         S.inputSyncedAddr = Core.addr(held)
     else
@@ -739,6 +743,7 @@ function Inv.sweep_remote_stashed()
                                 pcall(function() child:SetActorHiddenInGame(true) end)
                                 pcall(function() child:SetActorEnableCollision(false) end)
                                 S.remoteHidden[a] = child
+                                S.remoteNoCol[a] = child
                             end
                         end
                     end
@@ -751,9 +756,24 @@ function Inv.sweep_remote_stashed()
         if not stillHidden[a] then
             if Core.valid(actor) then
                 pcall(function() actor:SetActorHiddenInGame(false) end)
-                pcall(function() actor:SetActorEnableCollision(true) end)
             end
             S.remoteHidden[a] = nil
+        end
+    end
+
+    -- Re-enable collision on previously remote-stashed actors only after they are
+    -- detached from any player, so held items never collide with a player's capsule.
+    for a, actor in pairs(S.remoteNoCol) do
+        if not stillHidden[a] then
+            if not Core.valid(actor) then
+                S.remoteNoCol[a] = nil
+            else
+                local parent = get_attach_parent(actor)
+                if not Core.valid(parent) or not Core.is_character(parent) then
+                    pcall(function() actor:SetActorEnableCollision(true) end)
+                    S.remoteNoCol[a] = nil
+                end
+            end
         end
     end
 end
