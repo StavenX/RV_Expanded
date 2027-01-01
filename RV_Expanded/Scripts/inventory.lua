@@ -138,21 +138,10 @@ local function get_orig_scale(actor)
 end
 
 local function make_stash_transform()
-    local sc = cfg.stash_scale or 0.01
     return {
         Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
         Translation = { X = 0.0, Y = 0.0, Z = cfg.stash_z or 3000.0 },
-        Scale3D = { X = sc, Y = sc, Z = sc },
-    }
-end
-
-local function make_restore_transform(scale)
-    return {
-        Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
-        -- Keep overhead while restoring scale so SetAttachedPhysicsState never
-        -- places a full-scale collider inside the player capsule before PickUpActor.
-        Translation = { X = 0.0, Y = 0.0, Z = cfg.stash_z or 3000.0 },
-        Scale3D = { X = scale.X or 1.0, Y = scale.Y or 1.0, Z = scale.Z or 1.0 },
+        Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
     }
 end
 
@@ -286,10 +275,21 @@ local function stash_actor(pawn, actor, slotIdx)
     record_scale(actor)
     disable_item_input(actor)
 
+    -- Disable collision before Server_AttachActor: Internal_AttachActor calls
+    -- SetAttachedPhysicsState (QueryAndPhysics) and K2_AttachToActor(SnapToTarget)
+    -- before applying the Z=+3000 offset, which would otherwise launch the player
+    -- when stashing walkable items like planks.
+    pcall(function() actor:SetActorEnableCollision(false) end)
+    pcall(function() actor:SetActorHiddenInGame(true) end)
+
+    -- ScaleRule = 1 (KeepWorld) tells Internal_AttachActor to preserve the item's
+    -- original scale instead of overwriting it with the character's (1,1,1) scale.
     local ok, err = pcall(function()
-        pawn:Server_AttachActor(actor, pawn, make_stash_transform(), FName("None"), 0)
+        pawn:Server_AttachActor(actor, pawn, make_stash_transform(), FName("None"), 1)
     end)
     if not ok then
+        pcall(function() actor:SetActorHiddenInGame(false) end)
+        pcall(function() actor:SetActorEnableCollision(true) end)
         Core.log("Server_AttachActor(stash) failed: %s", tostring(err))
         return false
     end
@@ -304,15 +304,8 @@ end
 
 local function unstash_actor(pawn, actor)
     if not Core.valid(pawn) or not Core.valid(actor) then return false end
-    local origScale = get_orig_scale(actor)
 
     pcall(function() actor:SetActorHiddenInGame(false) end)
-    pcall(function() actor:SetActorRelativeScale3D(origScale) end)
-
-    -- Restore original scale overhead via server attachment first so all clients receive it before equip.
-    pcall(function()
-        pawn:Server_AttachActor(actor, pawn, make_restore_transform(origScale), FName("None"), 0)
-    end)
 
     local ok, err = pcall(function()
         if Core.has_function(pawn, "PickUpActor") then
@@ -331,7 +324,7 @@ local function unstash_actor(pawn, actor)
     end
 
     -- Re-enable actor collision only after PickUpActor -> SetPickedUpPhysicsState has
-    -- disabled mesh collision, so multi-collider items don't push the player capsule.
+    -- disabled mesh collision, so bulky/walkable items don't push the player capsule.
     pcall(function() actor:SetActorEnableCollision(true) end)
     S.inputSyncedAddr = nil
     enable_item_input_and_interactions(pawn, actor)
@@ -708,15 +701,13 @@ end
 
 function Inv.is_stashed_on(actor, pawn)
     if not Core.valid(actor) or not Core.valid(pawn) then return false end
+    if Core.same(get_held(pawn), actor) then return false end
     local parent = get_attach_parent(actor)
     if not Core.valid(parent) or not Core.same(parent, pawn) then return false end
-    local s = Core.call(actor, "GetActorScale3D")
-    if s and type(s.X) == "number" and s.X < 0.05 and s.Y < 0.05 and s.Z < 0.05 then
-        local aLoc = Core.call(actor, "K2_GetActorLocation")
-        local pLoc = Core.call(pawn, "K2_GetActorLocation")
-        if aLoc and pLoc and (aLoc.Z - pLoc.Z) > 2000.0 then
-            return true
-        end
+    local aLoc = Core.call(actor, "K2_GetActorLocation")
+    local pLoc = Core.call(pawn, "K2_GetActorLocation")
+    if aLoc and pLoc and (aLoc.Z - pLoc.Z) > 1500.0 then
+        return true
     end
     return false
 end
