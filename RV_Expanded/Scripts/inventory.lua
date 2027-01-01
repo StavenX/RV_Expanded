@@ -1,4 +1,4 @@
--- 5-slot multiplayer inventory backed by replicated actor attachment.
+-- 3-slot (configurable) multiplayer inventory backed by replicated actor attachment.
 -- The base game only supports one held actor, so stashed items are attached
 -- overhead at tiny scale via Server_AttachActor and hidden on clients.
 local Core = require("core")
@@ -25,8 +25,15 @@ local S = {
     lastAutoStashTime = 0.0,
     wasDriving = false,
     stashedForDriving = false,
+    lastDroppedActor = nil,
+    lastDroppedPawn = nil,
+    lastDroppedSlot = 1,
+    lastDroppedAt = -10.0,
     remoteHidden = {},       -- [addr] = actor
     hooksInstalled = false,
+    driverSeatHookInstalled = false,
+    vehHookInstalled = false,
+    pcEnterHookInstalled = false,
     loggedScrollOnce = false,
 }
 
@@ -57,6 +64,8 @@ local function reset_state(reason)
     S.expectedHeldAddr = nil
     S.inputSyncedAddr = nil
     S.stashedForDriving = false
+    S.lastDroppedActor = nil
+    S.lastDroppedPawn = nil
     emit_changed()
 end
 
@@ -145,7 +154,7 @@ local function make_restore_transform(scale)
 end
 
 function Inv.format_bar()
-    local maxS = cfg.max_slots or 5
+    local maxS = cfg.max_slots or 3
     local parts = {}
     for i = 1, maxS do
         local name = Core.valid(S.slots[i]) and Core.item_name(S.slots[i]) or "-"
@@ -155,7 +164,7 @@ function Inv.format_bar()
 end
 
 local function find_empty_slot()
-    local maxS = cfg.max_slots or 5
+    local maxS = cfg.max_slots or 3
     for i = 1, maxS do
         if not Core.valid(S.slots[i]) then return i end
     end
@@ -164,7 +173,7 @@ end
 
 local function dedup_actor(actor, keepSlot)
     if not Core.valid(actor) then return end
-    local maxS = cfg.max_slots or 5
+    local maxS = cfg.max_slots or 3
     for i = 1, maxS do
         if i ~= keepSlot and Core.valid(S.slots[i]) and Core.same(S.slots[i], actor) then
             S.slots[i] = nil
@@ -176,7 +185,7 @@ function Inv.sync(pawn)
     pawn = pawn or get_pawn()
     if not Core.valid(pawn) then return end
 
-    local maxS = cfg.max_slots or 5
+    local maxS = cfg.max_slots or 3
     local now = os.clock()
     local inPending = (now < S.pendingUntil)
     local held = get_held(pawn)
@@ -228,17 +237,19 @@ function Inv.sync(pawn)
         end
     else
         S.inputSyncedAddr = nil
-        local cur = S.slots[S.activeSlot]
-        if cur then
-            local parent = get_attach_parent(cur)
-            if not Core.valid(parent) or not Core.same(parent, pawn) then
-                S.slots[S.activeSlot] = nil
-            else
-                -- If still attached to the pawn but no longer overhead, it was dropped or consumed.
-                local aLoc = Core.call(cur, "K2_GetActorLocation")
-                local pLoc = Core.call(pawn, "K2_GetActorLocation")
-                if aLoc and pLoc and (aLoc.Z - pLoc.Z) < 1500.0 then
+        if not S.stashedForDriving then
+            local cur = S.slots[S.activeSlot]
+            if cur then
+                local parent = get_attach_parent(cur)
+                if not Core.valid(parent) or not Core.same(parent, pawn) then
                     S.slots[S.activeSlot] = nil
+                else
+                    -- If still attached to the pawn but no longer overhead, it was dropped or consumed.
+                    local aLoc = Core.call(cur, "K2_GetActorLocation")
+                    local pLoc = Core.call(pawn, "K2_GetActorLocation")
+                    if aLoc and pLoc and (aLoc.Z - pLoc.Z) < 1500.0 then
+                        S.slots[S.activeSlot] = nil
+                    end
                 end
             end
         end
@@ -248,7 +259,7 @@ end
 function Inv.get_snapshot()
     local pawn = get_pawn()
     if pawn then Inv.sync(pawn) end
-    local maxS = cfg.max_slots or 5
+    local maxS = cfg.max_slots or 3
     local snap = { activeSlot = S.activeSlot, maxSlots = maxS, slots = {} }
     for i = 1, maxS do
         local a = S.slots[i]
@@ -328,7 +339,7 @@ function Inv.switch_to(targetSlot)
     local pawn = get_pawn()
     if not pawn or Core.is_incapacitated(pawn) then return end
 
-    local maxS = cfg.max_slots or 5
+    local maxS = cfg.max_slots or 3
     while targetSlot < 1 do targetSlot = targetSlot + maxS end
     while targetSlot > maxS do targetSlot = targetSlot - maxS end
     if targetSlot == S.activeSlot then return end
@@ -353,6 +364,7 @@ function Inv.switch_to(targetSlot)
         end
 
         S.activeSlot = targetSlot
+        S.stashedForDriving = false
         local nextItem = S.slots[targetSlot]
         if Core.valid(nextItem) then
             unstash_actor(pawn, nextItem)
@@ -405,41 +417,71 @@ local function wants_held_interaction(pawn, lookAt, held)
     return wants
 end
 
-local function is_driver_seat(actor)
-    if not Core.valid(actor) then return false end
-    local n = Core.class_name(actor)
-    if n:find("DriverSeat", 1, true) or n:find("DriverChair", 1, true) then return true end
-    local rideable = false
-    pcall(function()
-        local out = {}
-        actor:IsRideable(out)
-        if Core.read_out(out, "IsRideable") == true then rideable = true end
-    end)
-    return rideable
+-- RE-UE4SS Blueprint RegisterHook callbacks execute post-function, so
+-- BP_DriverSeatInteraction:Interact has already called StartDrop -> Internal_DropActor
+-- before our hook runs. Track the dropped actor in Internal_DropActor and immediately
+-- re-attach/stash it on the same frame when vehicle entry fires.
+local function on_internal_drop_post(selfParam, targetParam)
+    if not cfg.enabled or cfg.auto_stash_on_drive == false or S.switching then return end
+    local pawn = Core.param(selfParam)
+    local lp = get_pawn()
+    if not pawn or not lp or not Core.same(pawn, lp) then return end
+
+    local tgt = Core.param(targetParam)
+    if not Core.valid(tgt) or Core.is_character(tgt) then return end
+
+    S.lastDroppedActor = tgt
+    S.lastDroppedPawn = pawn
+    S.lastDroppedSlot = S.activeSlot
+    S.lastDroppedAt = os.clock()
 end
 
--- Entering a driver/rideable seat normally drops the held item on the ground
--- (where it can clip into the vehicle). Stashing and clearing CurrentPickUpActor
--- before StartInteract runs keeps the item safe until the player exits.
-local function stash_for_driving(pawn, held)
-    if not Core.valid(pawn) or not Core.valid(held) or Core.is_character(held) then return end
+local function recover_dropped_for_driving(pawn, source)
+    if not cfg.enabled or cfg.auto_stash_on_drive == false or S.switching then return end
+    local actor = S.lastDroppedActor
+    local dropPawn = S.lastDroppedPawn
+    if not Core.valid(actor) or not Core.valid(dropPawn) then return end
+    if (os.clock() - S.lastDroppedAt) > 0.75 then
+        S.lastDroppedActor = nil
+        S.lastDroppedPawn = nil
+        return
+    end
+    if pawn and Core.valid(pawn) and not Core.same(pawn, dropPawn) then return end
+
+    local slotIdx = S.lastDroppedSlot or S.activeSlot
+    S.lastDroppedActor = nil
+    S.lastDroppedPawn = nil
+
     S.switching = true
-    pcall(function()
-        Inv.sync(pawn)
-        S.slots[S.activeSlot] = held
-        if stash_actor(pawn, held, S.activeSlot) then
-            S.lastStashedAddr = Core.addr(held)
+    local ok, err = pcall(function()
+        S.activeSlot = slotIdx
+        dedup_actor(actor, slotIdx)
+        S.slots[slotIdx] = actor
+        if stash_actor(dropPawn, actor, slotIdx) then
+            S.lastStashedAddr = Core.addr(actor)
             S.expectedHeldAddr = nil
             S.pendingUntil = os.clock() + (cfg.client_pending_sec or 0.65)
             S.stashedForDriving = true
-            pcall(function() pawn:TryToClearPickedUpActor(held) end)
-            pcall(function() pawn.CurrentPickUpActor = nil end)
-            pcall(function() pawn.IsHolding = false end)
-            Core.vlog("Auto-stashed %s safely before entering seat.", Core.item_name(held))
+            Core.log("Auto-stashed %s on entering driver seat (%s).", Core.item_name(actor), tostring(source or "?"))
             emit_changed()
         end
     end)
     S.switching = false
+    if not ok then Core.log("recover_dropped_for_driving error: %s", tostring(err)) end
+end
+
+local function on_driver_seat_interact_post(_seatParam, charParam)
+    recover_dropped_for_driving(Core.param(charParam), "DriverSeat:Interact")
+end
+
+local function on_try_enter_vehicle_post(_vehParam, charParam)
+    recover_dropped_for_driving(Core.param(charParam), "TryToEnterVehicle")
+end
+
+local function on_internal_enter_vehicle_post(pcParam, _vehParam)
+    local pc = Core.param(pcParam)
+    if not Core.valid(pc) or not Core.same(pc, Core.local_pc()) then return end
+    recover_dropped_for_driving(Core.get(pc, "CachedDriver"), "Internal_EnterVehicle")
 end
 
 local function on_start_interact_pre(selfParam, _HoldTime)
@@ -454,11 +496,6 @@ local function on_start_interact_pre(selfParam, _HoldTime)
 
     local lookAt = Core.get(pawn, "CurrentLookAtObject")
     if not Core.valid(lookAt) or Core.same(lookAt, held) then return end
-
-    if cfg.auto_stash_on_drive ~= false and is_driver_seat(lookAt) then
-        stash_for_driving(pawn, held)
-        return
-    end
 
     if not cfg.auto_stash_on_pickup then return end
 
@@ -505,6 +542,7 @@ local function on_start_interact_pre(selfParam, _HoldTime)
 end
 
 local function on_rep_pickup_post(selfParam)
+    if S.switching then return end
     local pawn = Core.param(selfParam)
     local lp = get_pawn()
     if not pawn or not lp or not Core.same(pawn, lp) then return end
@@ -524,10 +562,41 @@ local function on_rep_pickup_post(selfParam)
     emit_slot_switched()
 end
 
+local function try_install_vehicle_entry_hooks()
+    if not S.driverSeatHookInstalled then
+        local dsiPath = "/Game/Ride/Vehicle/Blueprints/BP_DriverSeatInteraction.BP_DriverSeatInteraction_C:Interact"
+        if Core.valid(StaticFindObject(dsiPath)) then
+            pcall(function() RegisterHook(dsiPath, on_driver_seat_interact_post) end)
+            S.driverSeatHookInstalled = true
+        end
+    end
+    if not S.vehHookInstalled then
+        local enterPath = Core.VEH_BP_PATH .. ":TryToEnterVehicle"
+        if Core.valid(StaticFindObject(enterPath)) then
+            pcall(function() RegisterHook(enterPath, on_try_enter_vehicle_post) end)
+            S.vehHookInstalled = true
+        end
+    end
+    if not S.pcEnterHookInstalled then
+        local pcEnterPath = "/Game/Ride/Character/Blueprints/BP_FirstPersonPlayerController.BP_FirstPersonPlayerController_C:Internal_EnterVehicle"
+        if Core.valid(StaticFindObject(pcEnterPath)) then
+            pcall(function() RegisterHook(pcEnterPath, on_internal_enter_vehicle_post) end)
+            S.pcEnterHookInstalled = true
+        end
+    end
+end
+
 function Inv.check_driving_state()
     if not cfg.enabled then return end
+    if S.hooksInstalled and (not S.driverSeatHookInstalled or not S.vehHookInstalled or not S.pcEnterHookInstalled) then
+        try_install_vehicle_entry_hooks()
+    end
+
     local rawPawn = Core.local_pawn()
     if Core.is_vehicle(rawPawn) then
+        if not S.wasDriving then
+            recover_dropped_for_driving(nil, "VehiclePossessed")
+        end
         S.wasDriving = true
         return
     end
@@ -706,11 +775,16 @@ function Inv.try_install_hooks()
     end
     local repPath = Core.CHAR_BP_PATH .. ":OnRep_CurrentPickUpActor"
     if Core.valid(StaticFindObject(repPath)) then
-        pcall(function() RegisterHook(repPath, function() end, on_rep_pickup_post) end)
+        pcall(function() RegisterHook(repPath, on_rep_pickup_post) end)
     end
+    local dropPath = Core.CHAR_BP_PATH .. ":Internal_DropActor"
+    if Core.valid(StaticFindObject(dropPath)) then
+        pcall(function() RegisterHook(dropPath, on_internal_drop_post) end)
+    end
+    try_install_vehicle_entry_hooks()
 
     S.hooksInstalled = true
-    Core.log("Inventory hooks installed (%d slots, auto-stash=%s).", cfg.max_slots or 5, tostring(cfg.auto_stash_on_pickup))
+    Core.log("Inventory hooks installed (%d slots, auto-stash=%s).", cfg.max_slots or 3, tostring(cfg.auto_stash_on_pickup))
     return true
 end
 
@@ -723,7 +797,7 @@ function Inv.dump_debug()
     if pawn then
         Inv.sync(pawn)
         Core.log("Held=%s", Core.full_name(get_held(pawn)))
-        for i = 1, (cfg.max_slots or 5) do
+        for i = 1, (cfg.max_slots or 3) do
             local it = S.slots[i]
             if Core.valid(it) then
                 local sc = Core.call(it, "GetActorScale3D")

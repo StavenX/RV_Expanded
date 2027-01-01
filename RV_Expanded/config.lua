@@ -3,7 +3,7 @@
 return {
     inventory = {
         enabled = true,
-        max_slots = 5,
+        max_slots = 3,
         auto_stash_on_pickup = true,     -- Move held item to a free slot when picking up another
         auto_stash_on_drive = true,      -- Stash held item before entering seats so the game doesn't drop it
         invert_scroll = false,

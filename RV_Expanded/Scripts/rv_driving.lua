@@ -65,7 +65,7 @@ function RV.try_install_hooks()
     if hookInstalled or not cfg.enabled then return hookInstalled end
     local path = Core.VEH_BP_PATH .. ":HandleGearBoxShift"
     if not Core.valid(StaticFindObject(path)) then return false end
-    pcall(function() RegisterHook(path, function() end, on_gearbox_shift_post) end)
+    pcall(function() RegisterHook(path, on_gearbox_shift_post) end)
     hookInstalled = true
     RV.sweep()
     return true
