@@ -31,7 +31,10 @@ local S = {
     lastDroppedAt = -10.0,
     remoteHidden = {},       -- [addr] = actor
     remoteNoCol = {},        -- [addr] = actor whose collision was disabled while stashed on a remote player
+    inClientAttachFix = false,
+    inRemoteFix = false,
     hooksInstalled = false,
+    clientAttachHookInstalled = false,
     driverSeatHookInstalled = false,
     vehHookInstalled = false,
     pcEnterHookInstalled = false,
@@ -88,6 +91,65 @@ end
 
 local function get_attach_parent(actor)
     return Core.call(actor, "GetAttachParentActor")
+end
+
+-- SetPickedUpPhysicsState disables collision on StaticMesh and subclass meshes
+-- (such as PowerJackPole's arm/jack and TruckFlipper's flipper).
+local function ensure_picked_up_physics(actor)
+    if not Core.valid(actor) or Core.is_character(actor) then return end
+    pcall(function()
+        local out = {}
+        actor:SetPickedUpPhysicsState(out)
+    end)
+end
+
+local function disable_stashed_physics(actor)
+    if not Core.valid(actor) or Core.is_character(actor) then return end
+    ensure_picked_up_physics(actor)
+    pcall(function() actor:SetActorEnableCollision(false) end)
+    pcall(function() actor:SetActorHiddenInGame(true) end)
+end
+
+local function is_rep_stashed(actor)
+    if not Core.valid(actor) then return false end
+    local ok, z = pcall(function() return actor.AttachmentReplication.LocationOffset.Z end)
+    return ok and type(z) == "number" and z > 1500.0
+end
+
+local function is_above_pawn(actor, pawn)
+    local aLoc = Core.call(actor, "K2_GetActorLocation")
+    local pLoc = Core.call(pawn, "K2_GetActorLocation")
+    return aLoc ~= nil and pLoc ~= nil and (aLoc.Z - pLoc.Z) > 1500.0
+end
+
+-- BP_Interactable_Actor_C:ReceiveCustomClientAttach returns true early whenever
+-- GetAttachParentActor() == AttachParent, which skips moving stashed items off
+-- HoldTransform/Mesh on clients. Mirror the server's Z=+3000 root attachment locally.
+local function attach_stashed_locally(actor, pawn)
+    if not Core.valid(actor) or not Core.valid(pawn) then return end
+    local z = cfg.stash_z or 3000.0
+    pcall(function()
+        actor:K2_AttachToActor(pawn, FName("None"), 2, 2, 1, false)
+        actor:K2_SetActorRelativeLocation({ X = 0.0, Y = 0.0, Z = z }, false, {}, true)
+    end)
+end
+
+-- Mirror Internal_PickUpActor on clients when ReceiveCustomClientAttach skipped
+-- re-attaching a previously stashed item back into a remote player's hands.
+local function ensure_remote_held_attached(pawn, actor)
+    if not Core.valid(pawn) or not Core.valid(actor) or Core.is_character(actor) then return end
+    ensure_picked_up_physics(actor)
+    pcall(function() actor:SetActorHiddenInGame(false) end)
+    if not S.inRemoteFix and is_above_pawn(actor, pawn) then
+        S.inRemoteFix = true
+        pcall(function()
+            local out = {}
+            pawn:Internal_PickUpActor(actor, out)
+        end)
+        S.inRemoteFix = false
+        ensure_picked_up_physics(actor)
+        pcall(function() actor:SetActorHiddenInGame(false) end)
+    end
 end
 
 local function notify(pawn, text)
@@ -206,6 +268,7 @@ function Inv.sync(pawn)
             S.lastStashedAddr = nil
             S.expectedHeldAddr = nil
             if held and not Core.is_character(held) then
+                ensure_picked_up_physics(held)
                 enable_item_input_and_interactions(pawn, held)
                 S.inputSyncedAddr = heldAddr
             else
@@ -223,6 +286,7 @@ function Inv.sync(pawn)
             dedup_actor(held, S.activeSlot)
             S.slots[S.activeSlot] = held
             if heldAddr and S.inputSyncedAddr ~= heldAddr then
+                ensure_picked_up_physics(held)
                 enable_item_input_and_interactions(pawn, held)
                 S.inputSyncedAddr = heldAddr
             end
@@ -235,13 +299,8 @@ function Inv.sync(pawn)
                 local parent = get_attach_parent(cur)
                 if not Core.valid(parent) or not Core.same(parent, pawn) then
                     S.slots[S.activeSlot] = nil
-                else
-                    -- If still attached to the pawn but no longer overhead, it was dropped or consumed.
-                    local aLoc = Core.call(cur, "K2_GetActorLocation")
-                    local pLoc = Core.call(pawn, "K2_GetActorLocation")
-                    if aLoc and pLoc and (aLoc.Z - pLoc.Z) < 1500.0 then
-                        S.slots[S.activeSlot] = nil
-                    end
+                elseif not is_rep_stashed(cur) and not is_above_pawn(cur, pawn) then
+                    S.slots[S.activeSlot] = nil
                 end
             end
         end
@@ -279,8 +338,7 @@ local function stash_actor(pawn, actor, slotIdx)
     -- SetAttachedPhysicsState (QueryAndPhysics) and K2_AttachToActor(SnapToTarget)
     -- before applying the Z=+3000 offset, which would otherwise launch the player
     -- when stashing walkable items like planks.
-    pcall(function() actor:SetActorEnableCollision(false) end)
-    pcall(function() actor:SetActorHiddenInGame(true) end)
+    disable_stashed_physics(actor)
 
     -- ScaleRule = 1 (KeepWorld) tells Internal_AttachActor to preserve the item's
     -- original scale instead of overwriting it with the character's (1,1,1) scale.
@@ -294,8 +352,10 @@ local function stash_actor(pawn, actor, slotIdx)
         return false
     end
 
-    pcall(function() actor:SetActorHiddenInGame(true) end)
-    pcall(function() actor:SetActorEnableCollision(false) end)
+    disable_stashed_physics(actor)
+    if Core.call(pawn, "HasAuthority") ~= true then
+        attach_stashed_locally(actor, pawn)
+    end
     pcall(function() pawn:UpdatePickedUpAndAttachedToPlayerInteractions(nil) end)
     S.inputSyncedAddr = nil
     Core.vlog("Stashed %s in slot %d", Core.item_name(actor), slotIdx)
@@ -323,8 +383,9 @@ local function unstash_actor(pawn, actor)
         end
     end
 
-    -- Re-enable actor collision only after PickUpActor -> SetPickedUpPhysicsState has
-    -- disabled mesh collision, so bulky/walkable items don't push the player capsule.
+    -- Ensure SetPickedUpPhysicsState has cleared mesh collision on all sub-meshes
+    -- before re-enabling actor collision (required on clients if PickUpActor fell back).
+    ensure_picked_up_physics(actor)
     pcall(function() actor:SetActorEnableCollision(true) end)
     S.inputSyncedAddr = nil
     enable_item_input_and_interactions(pawn, actor)
@@ -420,18 +481,101 @@ end
 -- before our hook runs. Track the dropped actor in Internal_DropActor and immediately
 -- re-attach/stash it on the same frame when vehicle entry fires.
 local function on_internal_drop_post(selfParam, targetParam)
-    if not cfg.enabled or cfg.auto_stash_on_drive == false or S.switching then return end
+    if not cfg.enabled then return end
     local pawn = Core.param(selfParam)
+    local tgt = Core.param(targetParam)
+    if Core.valid(tgt) and not Core.is_character(tgt) then
+        local a = Core.addr(tgt)
+        if a then
+            S.remoteHidden[a] = nil
+            S.remoteNoCol[a] = nil
+        end
+        pcall(function() tgt:SetActorHiddenInGame(false) end)
+        pcall(function() tgt:SetActorEnableCollision(true) end)
+    end
+
+    if cfg.auto_stash_on_drive == false or S.switching then return end
     local lp = get_pawn()
     if not pawn or not lp or not Core.same(pawn, lp) then return end
-
-    local tgt = Core.param(targetParam)
     if not Core.valid(tgt) or Core.is_character(tgt) then return end
 
     S.lastDroppedActor = tgt
     S.lastDroppedPawn = pawn
     S.lastDroppedSlot = S.activeSlot
     S.lastDroppedAt = os.clock()
+end
+
+-- Server_AttachActor invokes CheckForMonkeyGrab right before Internal_AttachActor.
+-- For client stashes, SetActorEnableCollision(false) only ran on the client, so
+-- disabling collision here prevents Internal_AttachActor from snapping a colliding
+-- QueryAndPhysics item inside the client's capsule on the server.
+local function on_check_monkey_grab_post(selfParam, actorParam, parentParam)
+    if not cfg.enabled then return end
+    local pawn = Core.param(selfParam)
+    local actor = Core.param(actorParam)
+    local parent = Core.param(parentParam)
+    if not Core.valid(pawn) or not Core.valid(actor) or not Core.valid(parent) then return end
+    if Core.is_character(actor) or not Core.same(pawn, parent) then return end
+
+    disable_stashed_physics(actor)
+end
+
+-- Undo SetAttachedPhysicsState (QueryAndPhysics) on the exact same frame a stash
+-- attaches on the server, rather than waiting for the periodic remote sweep.
+local function on_internal_attach_post(selfParam, actorParam, parentParam)
+    if not cfg.enabled then return end
+    local pawn = Core.param(selfParam)
+    local actor = Core.param(actorParam)
+    local parent = Core.param(parentParam)
+    if not Core.valid(pawn) or not Core.valid(actor) or not Core.valid(parent) then return end
+    if Core.is_character(actor) or not Core.same(pawn, parent) then return end
+
+    disable_stashed_physics(actor)
+    local lp = get_pawn()
+    if not lp or not Core.same(pawn, lp) then
+        local a = Core.addr(actor)
+        if a then
+            S.remoteHidden[a] = actor
+            S.remoteNoCol[a] = actor
+        end
+    end
+end
+
+-- BP_Interactable_Actor_C:ReceiveCustomClientAttach returns true early when
+-- GetAttachParentActor() == AttachParent, which skips both stashing and unstashing
+-- transitions on clients because the actor stays parented to the same character.
+local function on_client_attach_post(selfParam, parentParam)
+    if not cfg.enabled or S.inClientAttachFix then return end
+    local actor = Core.param(selfParam)
+    local parent = Core.param(parentParam)
+    if not Core.valid(actor) or not Core.valid(parent) then return end
+    if Core.is_character(actor) or not Core.is_character(parent) then return end
+
+    S.inClientAttachFix = true
+    pcall(function()
+        local lp = get_pawn()
+        local isLocal = lp ~= nil and Core.same(parent, lp)
+        local a = Core.addr(actor)
+
+        if is_rep_stashed(actor) then
+            if isLocal and os.clock() < S.pendingUntil and a and a == S.expectedHeldAddr then
+                return
+            end
+            disable_stashed_physics(actor)
+            attach_stashed_locally(actor, parent)
+            if not isLocal and a then
+                S.remoteHidden[a] = actor
+                S.remoteNoCol[a] = actor
+            end
+        else
+            ensure_picked_up_physics(actor)
+            if not isLocal then
+                ensure_remote_held_attached(parent, actor)
+                if a then S.remoteHidden[a] = nil end
+            end
+        end
+    end)
+    S.inClientAttachFix = false
 end
 
 local function recover_dropped_for_driving(pawn, source)
@@ -529,6 +673,7 @@ local function on_start_interact_pre(selfParam, _HoldTime)
         else
             pawn:Server_PickUpActor(lookAt)
         end
+        ensure_picked_up_physics(lookAt)
         enable_item_input_and_interactions(pawn, lookAt)
 
         notify(pawn, Inv.format_bar())
@@ -540,13 +685,25 @@ local function on_start_interact_pre(selfParam, _HoldTime)
 end
 
 local function on_rep_pickup_post(selfParam)
-    if S.switching then return end
     local pawn = Core.param(selfParam)
+    if not Core.valid(pawn) then return end
+
     local lp = get_pawn()
-    if not pawn or not lp or not Core.same(pawn, lp) then return end
+    if not lp or not Core.same(pawn, lp) then
+        local held = get_held(pawn)
+        if Core.valid(held) and not Core.is_character(held) then
+            ensure_remote_held_attached(pawn, held)
+            local a = Core.addr(held)
+            if a then S.remoteHidden[a] = nil end
+        end
+        return
+    end
+
+    if S.switching then return end
 
     local held = get_held(pawn)
     if Core.valid(held) then
+        ensure_picked_up_physics(held)
         pcall(function() held:SetActorHiddenInGame(false) end)
         enable_item_input_and_interactions(pawn, held)
         S.inputSyncedAddr = Core.addr(held)
@@ -559,7 +716,14 @@ local function on_rep_pickup_post(selfParam)
     emit_slot_switched()
 end
 
-local function try_install_vehicle_entry_hooks()
+local function try_install_late_hooks()
+    if not S.clientAttachHookInstalled then
+        local caPath = "/Game/Ride/Interactables/BP_Interactable_Actor.BP_Interactable_Actor_C:ReceiveCustomClientAttach"
+        if Core.valid(StaticFindObject(caPath)) then
+            pcall(function() RegisterHook(caPath, on_client_attach_post) end)
+            S.clientAttachHookInstalled = true
+        end
+    end
     if not S.driverSeatHookInstalled then
         local dsiPath = "/Game/Ride/Vehicle/Blueprints/BP_DriverSeatInteraction.BP_DriverSeatInteraction_C:Interact"
         if Core.valid(StaticFindObject(dsiPath)) then
@@ -585,8 +749,8 @@ end
 
 function Inv.check_driving_state()
     if not cfg.enabled then return end
-    if S.hooksInstalled and (not S.driverSeatHookInstalled or not S.vehHookInstalled or not S.pcEnterHookInstalled) then
-        try_install_vehicle_entry_hooks()
+    if S.hooksInstalled and (not S.clientAttachHookInstalled or not S.driverSeatHookInstalled or not S.vehHookInstalled or not S.pcEnterHookInstalled) then
+        try_install_late_hooks()
     end
 
     local rawPawn = Core.local_pawn()
@@ -700,16 +864,11 @@ local function on_mouse_wheel(selfParam, ActionValue)
 end
 
 function Inv.is_stashed_on(actor, pawn)
-    if not Core.valid(actor) or not Core.valid(pawn) then return false end
+    if not Core.valid(actor) or not Core.valid(pawn) or Core.is_character(actor) then return false end
     if Core.same(get_held(pawn), actor) then return false end
     local parent = get_attach_parent(actor)
     if not Core.valid(parent) or not Core.same(parent, pawn) then return false end
-    local aLoc = Core.call(actor, "K2_GetActorLocation")
-    local pLoc = Core.call(pawn, "K2_GetActorLocation")
-    if aLoc and pLoc and (aLoc.Z - pLoc.Z) > 1500.0 then
-        return true
-    end
-    return false
+    return is_rep_stashed(actor) or is_above_pawn(actor, pawn)
 end
 
 function Inv.sweep_remote_stashed()
@@ -720,6 +879,11 @@ function Inv.sweep_remote_stashed()
 
     for _, pawn in ipairs(pawns) do
         if Core.valid(pawn) and (not lp or not Core.same(pawn, lp)) then
+            local held = get_held(pawn)
+            if Core.valid(held) and not Core.is_character(held) then
+                ensure_remote_held_attached(pawn, held)
+            end
+
             local attached = {}
             pcall(function() pawn:GetAttachedActors(attached, true, false) end)
             local list = (type(attached.OutActors) == "table") and attached.OutActors or attached
@@ -730,9 +894,11 @@ function Inv.sweep_remote_stashed()
                         local a = Core.addr(child)
                         if a then
                             stillHidden[a] = child
-                            if not S.remoteHidden[a] then
-                                pcall(function() child:SetActorHiddenInGame(true) end)
-                                pcall(function() child:SetActorEnableCollision(false) end)
+                            if not S.remoteHidden[a] or not is_above_pawn(child, pawn) then
+                                disable_stashed_physics(child)
+                                if not is_above_pawn(child, pawn) then
+                                    attach_stashed_locally(child, pawn)
+                                end
                                 S.remoteHidden[a] = child
                                 S.remoteNoCol[a] = child
                             end
@@ -792,7 +958,15 @@ function Inv.try_install_hooks()
     if Core.valid(StaticFindObject(dropPath)) then
         pcall(function() RegisterHook(dropPath, on_internal_drop_post) end)
     end
-    try_install_vehicle_entry_hooks()
+    local monkeyPath = Core.CHAR_BP_PATH .. ":CheckForMonkeyGrab"
+    if Core.valid(StaticFindObject(monkeyPath)) then
+        pcall(function() RegisterHook(monkeyPath, on_check_monkey_grab_post) end)
+    end
+    local attachPath = Core.CHAR_BP_PATH .. ":Internal_AttachActor"
+    if Core.valid(StaticFindObject(attachPath)) then
+        pcall(function() RegisterHook(attachPath, on_internal_attach_post) end)
+    end
+    try_install_late_hooks()
 
     S.hooksInstalled = true
     Core.log("Inventory hooks installed (%d slots, auto-stash=%s).", cfg.max_slots or 3, tostring(cfg.auto_stash_on_pickup))
@@ -803,17 +977,25 @@ function Inv.dump_debug()
     local pawn = get_pawn()
     local pc = Core.local_pc()
     Core.log("--- Inventory Debug ---")
-    Core.log("Authority(PC)=%s | ActiveSlot=%d | Bar=%s",
-        tostring(pc and Core.call(pc, "HasAuthority")), S.activeSlot, Inv.format_bar())
+    Core.log("Authority(PC)=%s | ActiveSlot=%d | ClientAttachHook=%s | Bar=%s",
+        tostring(pc and Core.call(pc, "HasAuthority")), S.activeSlot, tostring(S.clientAttachHookInstalled), Inv.format_bar())
     if pawn then
         Inv.sync(pawn)
+        local pLoc = Core.call(pawn, "K2_GetActorLocation")
         Core.log("Held=%s", Core.full_name(get_held(pawn)))
         for i = 1, (cfg.max_slots or 3) do
             local it = S.slots[i]
             if Core.valid(it) then
                 local sc = Core.call(it, "GetActorScale3D")
                 local scStr = sc and string.format("(%.2f,%.2f,%.2f)", sc.X, sc.Y, sc.Z) or "nil"
-                Core.log("  slot[%d]: %s | scale=%s", i, Core.full_name(it), scStr)
+                local aLoc = Core.call(it, "K2_GetActorLocation")
+                local dz = (aLoc and pLoc) and (aLoc.Z - pLoc.Z) or 0
+                local okR, repZ = pcall(function() return it.AttachmentReplication.LocationOffset.Z end)
+                local colOn = Core.call(it, "GetActorEnableCollision")
+                local sm = Core.get(it, "StaticMesh")
+                local smCol = sm and Core.call(sm, "GetCollisionEnabled") or "?"
+                Core.log("  slot[%d]: %s | scale=%s | dZ=%.0f | repZ=%s | actorCol=%s | smCol=%s",
+                    i, Core.item_name(it), scStr, dz, okR and string.format("%.0f", repZ) or "?", tostring(colOn), tostring(smCol))
             end
         end
     end
