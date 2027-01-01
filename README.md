@@ -98,4 +98,6 @@ Edit `ue4ss\Mods\RV_Expanded\config.lua` in any text editor:
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE) (`PolyForm-Noncommercial-1.0.0`). You are free to use, modify, and share this mod for noncommercial purposes, but you may not sell it or use it commercially.
+
+`Required Notice: Copyright StavenX (https://github.com/StavenX/RV_Expanded)`
