@@ -1,0 +1,19 @@
+# Generated icon/portrait cache & temp files
+cache_*.png
+_thumb_*.png
+*.tmp
+
+# Release build artifacts
+dist/
+*.zip
+
+# UE4SS logs & dumps
+UE4SS.log
+*.jmap
+discovery.txt
+
+# OS / Editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

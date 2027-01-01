@@ -1,0 +1,102 @@
+name: Release RV_Expanded
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version tag
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ github.event.inputs.tag }}" } else { "${{ github.ref_name }}" }
+          if (-not $tag.StartsWith("v")) { $tag = "v$tag" }
+          $cleanVer = $tag.TrimStart("v")
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "version=$cleanVer" >> $env:GITHUB_OUTPUT
+
+      - name: Validate mod files exist
+        shell: pwsh
+        run: |
+          $required = @(
+            "RV_Expanded/enabled.txt",
+            "RV_Expanded/config.lua",
+            "RV_Expanded/Scripts/main.lua",
+            "RV_Expanded/Scripts/core.lua",
+            "RV_Expanded/Scripts/capture.lua",
+            "RV_Expanded/Scripts/inventory.lua",
+            "RV_Expanded/Scripts/rv_driving.lua",
+            "RV_Expanded/Scripts/third_person.lua",
+            "RV_Expanded/Scripts/hud_hotbar.lua",
+            "RV_Expanded/Scripts/hud_party.lua"
+          )
+          foreach ($f in $required) {
+            if (-not (Test-Path $f)) { throw "Missing required mod file: $f" }
+          }
+          Write-Host "All required RV_Expanded files verified."
+
+      - name: Build Mod-Only release zip
+        shell: pwsh
+        run: |
+          ./package.ps1 -Version "${{ steps.ver.outputs.version }}"
+
+      - name: Build All-in-One bundle with official RE-UE4SS (best effort)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ProgressPreference = "SilentlyContinue"
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $headers = @{ "User-Agent" = "RV_Expanded-Release-Workflow" }
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/UE4SS-RE/RE-UE4SS/releases/tags/experimental-latest" -Headers $headers
+          $asset = $rel.assets | Where-Object { $_.name -match "^UE4SS_v.*\.zip$" -and $_.name -notmatch "zDEV|PDB|Debug" } | Select-Object -First 1
+          if (-not $asset) {
+            throw "Could not locate official RE-UE4SS release zip asset."
+          }
+          Write-Host "Downloading official RE-UE4SS: $($asset.name)"
+          $ue4ssZip = "dist/ue4ss_upstream.zip"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $ue4ssZip
+
+          $bundleDir = "dist/bundle_stage"
+          Expand-Archive -Path $ue4ssZip -DestinationPath $bundleDir -Force
+
+          # Normalize layout: ensure ue4ss/Mods/RV_Expanded exists
+          $modsDir = if (Test-Path "$bundleDir/ue4ss/Mods") { "$bundleDir/ue4ss/Mods" } else { "$bundleDir/Mods" }
+          $modDest = Join-Path $modsDir "RV_Expanded"
+          New-Item -ItemType Directory -Path $modDest -Force | Out-Null
+
+          Copy-Item -Path "RV_Expanded/enabled.txt" -Destination $modDest
+          Copy-Item -Path "RV_Expanded/config.lua"  -Destination $modDest
+          Copy-Item -Path "RV_Expanded/Scripts"     -Destination $modDest -Recurse
+          Copy-Item -Path "README.md"               -Destination $modDest
+          Copy-Item -Path "LICENSE"                 -Destination $modDest
+
+          $bundleZip = "dist/RV_Expanded-$tag-with-UE4SS.zip"
+          Compress-Archive -Path "$bundleDir/*" -DestinationPath $bundleZip -Force
+          Remove-Item $bundleDir -Recurse -Force
+          Remove-Item $ue4ssZip -Force
+          Write-Host "Built bundled release archive: $bundleZip"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: "RV_Expanded ${{ steps.ver.outputs.tag }}"
+          generate_release_notes: true
+          files: |
+            dist/RV_Expanded-*.zip
