@@ -12,7 +12,7 @@ local DIR = Core.mod_dir("ue4ss/Mods/RV_Expanded")
 local DEFAULTS = {
     inventory = {
         enabled = true,
-        max_slots = 5,
+        max_slots = 3,
         auto_stash_on_pickup = true,
         auto_stash_on_drive = true,
         invert_scroll = false,
@@ -165,8 +165,9 @@ Core.bind_key(cfg.debug_key, nil, function()
     Core.log("=== Debug Dump Complete ===")
 end)
 
-Core.log("v%s loaded from %s | Scroll: 5-slot inv | %s: 3P (on-foot) | %s: Front | Arrows: Zoom/Shoulder | %s: Party | %s: Hotbar | %s: Debug",
+Core.log("v%s loaded from %s | Scroll: %d-slot inv | %s: 3P (on-foot) | %s: Front | Arrows: Zoom/Shoulder | %s: Party | %s: Hotbar | %s: Debug",
     VERSION, DIR,
+    cfg.inventory.max_slots or 3,
     tostring(cfg.third_person.toggle_key),
     tostring(cfg.third_person.front_view_key),
     tostring(cfg.party_frame.toggle_key),

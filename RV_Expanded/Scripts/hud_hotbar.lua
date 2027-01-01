@@ -174,7 +174,7 @@ local function build_ui(pc, maxSlots)
 
     W = { root = root, slots = slotsUI, maxSlots = maxSlots }
     lastWorldAddr = Core.addr(world)
-    Core.vlog("Visual 5-slot hotbar built (%d slots).", maxSlots)
+    Core.vlog("Visual hotbar built (%d slots).", maxSlots)
     return true
 end
 
